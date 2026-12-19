@@ -300,6 +300,77 @@
         });
     }
 
+    // IPK1: magic, little-endian JSON byte length, UTF-8 metadata, then raw blobs.
+    // Keep the images out of JSON so large libraries don't need base64 copies.
+    async function downloadBackup() {
+        const d = await db();
+        const snapshot = d.transaction([STORE_PACKS, STORE_IMAGES], 'readonly');
+        const [packs, records] = await Promise.all([
+            reqPromise(snapshot.objectStore(STORE_PACKS).getAll()),
+            reqPromise(snapshot.objectStore(STORE_IMAGES).getAll()),
+        ]);
+        if (!packs.length) return toast(t('backup.empty'), 'warning');
+        const images = records.map(({ blob, ...meta }) => ({ ...meta, size: blob.size }));
+        const metadata = new TextEncoder().encode(JSON.stringify({ packs, images }));
+        const length = new DataView(new ArrayBuffer(4));
+        length.setUint32(0, metadata.length, true);
+        const archive = new Blob(['IPK1', length, metadata, ...records.map(r => r.blob)], { type: 'application/octet-stream' });
+        const link = document.createElement('a');
+        link.download = `ImagePacks-${new Date().toISOString().replace(/[:.]/g, '-')}.ipk`;
+        link.href = URL.createObjectURL(archive);
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    }
+
+    async function readBackup(file) {
+        const header = new DataView(await file.slice(0, 8).arrayBuffer());
+        if (header.getUint32(0) !== 0x49504b31) throw new Error('Invalid IPK header');
+        let offset = 8 + header.getUint32(4, true);
+        if (offset > file.size) throw new Error('Missing metadata');
+        const { packs, images } = JSON.parse(await file.slice(8, offset).text());
+        if (!Array.isArray(packs) || !packs.length || !Array.isArray(images)) throw new Error('Invalid library');
+        const ids = new Map();
+        const restoredPacks = packs.map(({ id, name, created, updated, order }) => {
+            if (typeof id !== 'string' || ids.has(id) || typeof name !== 'string' ||
+                ![created, updated, order].every(Number.isFinite)) throw new Error('Invalid pack');
+            ids.set(id, uid('pack'));
+            return { id: ids.get(id), name, created, updated, order };
+        });
+        const records = images.map(({ packId, name, type, size, w, h, added }) => {
+            if (!ids.has(packId) || typeof name !== 'string' || typeof type !== 'string' ||
+                !/^image\/[\w.+-]+$/i.test(type) || ![w, h, added].every(Number.isFinite) ||
+                !Number.isSafeInteger(size) || size < 0 || offset + size > file.size) throw new Error('Invalid image');
+            const blob = file.slice(offset, offset + size, type);
+            offset += size;
+            return { id: uid('img'), packId: ids.get(packId), name, type, size, w, h, added, blob };
+        });
+        if (offset !== file.size) throw new Error('Invalid archive size');
+        return { packs: restoredPacks, records };
+    }
+
+    async function restoreBackup(file) {
+        const { packs, records } = await readBackup(file);
+        const counts = { packs: packs.length, images: records.length };
+        if (!await confirmDialog(t('backup.confirm', counts))) return;
+        const d = await db();
+        // Commit both stores together, including on quota or ID collision errors.
+        await new Promise((resolve, reject) => {
+            const transaction = d.transaction([STORE_PACKS, STORE_IMAGES], 'readwrite');
+            transaction.oncomplete = () => resolve();
+            transaction.onabort = () => reject(transaction.error);
+            try {
+                const ps = transaction.objectStore(STORE_PACKS);
+                const imgs = transaction.objectStore(STORE_IMAGES);
+                for (const pack of packs) ps.add(pack);
+                for (const record of records) imgs.add(record);
+            } catch (error) {
+                transaction.abort();
+                reject(error);
+            }
+        });
+        toast(t('backup.done', counts), 'success');
+    }
+
     async function dbDeleteImages(ids) {
         const d = await db();
         await new Promise((resolve, reject) => {
@@ -2294,6 +2365,11 @@
                             <input type="number" id="ipk_set_maxside" class="text_pole" min="0" max="4096" step="128">
                         </div>
 
+                        <h4 class="ipk-settings__heading" data-i18n="backup.title"></h4>
+                        <p class="ipk-settings__desc" data-i18n="backup.hint"></p>
+                        <button type="button" class="ipk-settings__primary" id="ipk_backup" data-i18n="backup.save"></button>
+                        <button type="button" class="ipk-settings__primary" id="ipk_restore" data-i18n="backup.restore"></button>
+                        <input type="file" hidden accept=".ipk" id="ipk_archive">
                         <p class="ipk-settings__foot" data-i18n="set.help"></p>
                     </div>
                 </div>
@@ -2341,6 +2417,29 @@
             saveSettings();
         });
         wrap.querySelector('#ipk_set_open').addEventListener('click', openManager);
+        const backup = wrap.querySelector('#ipk_backup');
+        const restore = wrap.querySelector('#ipk_restore');
+        const archive = wrap.querySelector('#ipk_archive');
+        async function runBackup(file) {
+            if (state.importJob) return toast(t('backup.busy'), 'warning');
+            backup.disabled = restore.disabled = true;
+            try {
+                if (file) await restoreBackup(file);
+                else await downloadBackup();
+            } catch (error) {
+                console.error(`${LOG} backup failed`, error);
+                toast(t(file ? 'backup.restoreError' : 'backup.saveError'), 'error');
+            } finally {
+                backup.disabled = restore.disabled = false;
+            }
+        }
+        backup.addEventListener('click', () => runBackup());
+        restore.addEventListener('click', () => archive.click());
+        archive.addEventListener('change', () => {
+            const file = archive.files[0];
+            archive.value = '';
+            if (file) runBackup(file);
+        });
         return true;
     }
 

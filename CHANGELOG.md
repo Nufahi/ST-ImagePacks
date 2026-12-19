@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0
+
+- Download all packs and images as a single `.ipk` backup in extension settings. Restore it as new packs without overwriting existing images. Download a fresh copy after library changes.
+
 ## 1.4.0
 
 - Discover upload fields incrementally; ignore chat streaming and the extension's own UI mutations. Scan known fields in short idle slices and pause scanning in hidden tabs.
