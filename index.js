@@ -20,7 +20,7 @@
  *      picked them through the OS file dialog. No other extension needs to be
  *      patched or even know we exist.
  *
- * Everything is local. Nothing is uploaded anywhere by this extension itself.
+ * Local by default. Optional backups go to the current SillyTavern account.
  */
 
 (function () {
@@ -185,6 +185,7 @@
         jpegQuality: 0.9,
         lastPackId: '',
         rememberLastPack: true,
+        serverBackup: false,
     };
 
     function settings() {
@@ -260,6 +261,7 @@
 
     async function dbPutPack(pack) {
         const os = await tx(STORE_PACKS, 'readwrite');
+        os.transaction.oncomplete = scheduleBackup;
         await reqPromise(os.put(pack));
         return pack;
     }
@@ -275,6 +277,7 @@
             t2.oncomplete = () => resolve();
             t2.onerror = () => reject(t2.error);
         });
+        scheduleBackup();
     }
 
     async function dbGetImages(packId) {
@@ -298,23 +301,29 @@
             t2.oncomplete = () => resolve();
             t2.onerror = () => reject(t2.error);
         });
+        scheduleBackup();
     }
 
     // IPK1: magic, little-endian JSON byte length, UTF-8 metadata, then raw blobs.
     // Keep the images out of JSON so large libraries don't need base64 copies.
-    async function downloadBackup() {
+    async function createBackup() {
         const d = await db();
         const snapshot = d.transaction([STORE_PACKS, STORE_IMAGES], 'readonly');
         const [packs, records] = await Promise.all([
             reqPromise(snapshot.objectStore(STORE_PACKS).getAll()),
             reqPromise(snapshot.objectStore(STORE_IMAGES).getAll()),
         ]);
-        if (!packs.length) return toast(t('backup.empty'), 'warning');
+        if (!packs.length) return null;
         const images = records.map(({ blob, ...meta }) => ({ ...meta, size: blob.size }));
         const metadata = new TextEncoder().encode(JSON.stringify({ packs, images }));
         const length = new DataView(new ArrayBuffer(4));
         length.setUint32(0, metadata.length, true);
-        const archive = new Blob(['IPK1', length, metadata, ...records.map(r => r.blob)], { type: 'application/octet-stream' });
+        return new Blob(['IPK1', length, metadata, ...records.map(r => r.blob)], { type: 'application/octet-stream' });
+    }
+
+    async function downloadBackup() {
+        const archive = await createBackup();
+        if (!archive) return toast(t('backup.empty'), 'warning');
         const link = document.createElement('a');
         link.download = `ImagePacks-${new Date().toISOString().replace(/[:.]/g, '-')}.ipk`;
         link.href = URL.createObjectURL(archive);
@@ -322,7 +331,7 @@
         setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     }
 
-    async function readBackup(file) {
+    async function readBackup(file, preserveIds = false) {
         const header = new DataView(await file.slice(0, 8).arrayBuffer());
         if (header.getUint32(0) !== 0x49504b31) throw new Error('Invalid IPK header');
         let offset = 8 + header.getUint32(4, true);
@@ -333,16 +342,17 @@
         const restoredPacks = packs.map(({ id, name, created, updated, order }) => {
             if (typeof id !== 'string' || ids.has(id) || typeof name !== 'string' ||
                 ![created, updated, order].every(Number.isFinite)) throw new Error('Invalid pack');
-            ids.set(id, uid('pack'));
+            ids.set(id, preserveIds ? id : uid('pack'));
             return { id: ids.get(id), name, created, updated, order };
         });
-        const records = images.map(({ packId, name, type, size, w, h, added }) => {
+        const records = images.map(({ id, packId, name, type, size, w, h, added }) => {
+            if (preserveIds && typeof id !== 'string') throw new Error('Invalid image ID');
             if (!ids.has(packId) || typeof name !== 'string' || typeof type !== 'string' ||
                 !/^image\/[\w.+-]+$/i.test(type) || ![w, h, added].every(Number.isFinite) ||
                 !Number.isSafeInteger(size) || size < 0 || offset + size > file.size) throw new Error('Invalid image');
             const blob = file.slice(offset, offset + size, type);
             offset += size;
-            return { id: uid('img'), packId: ids.get(packId), name, type, size, w, h, added, blob };
+            return { id: preserveIds ? id : uid('img'), packId: ids.get(packId), name, type, size, w, h, added, blob };
         });
         if (offset !== file.size) throw new Error('Invalid archive size');
         return { packs: restoredPacks, records };
@@ -352,6 +362,12 @@
         const { packs, records } = await readBackup(file);
         const counts = { packs: packs.length, images: records.length };
         if (!await confirmDialog(t('backup.confirm', counts))) return;
+        await insertBackup(packs, records);
+        scheduleBackup();
+        toast(t('backup.done', counts), 'success');
+    }
+
+    async function insertBackup(packs, records) {
         const d = await db();
         // Commit both stores together, including on quota or ID collision errors.
         await new Promise((resolve, reject) => {
@@ -368,7 +384,104 @@
                 reject(error);
             }
         });
-        toast(t('backup.done', counts), 'success');
+    }
+
+    const serverName = 'ST-ImagePacks.ipk';
+    const serverPath = `/user/files/${serverName}`;
+    const versionKey = 'ipk.serverETag';
+    const dirtyKey = 'ipk.pendingBackup';
+    let serverVersion;
+    let backupTimer;
+    let backupQueue = Promise.resolve();
+    let backupStatus = 'server.off';
+
+    function showBackupStatus(key) {
+        backupStatus = key;
+        const label = document.getElementById('ipk_server_status');
+        if (label) label.textContent = t(key);
+    }
+
+    async function remoteVersion() {
+        const res = await fetch(serverPath, { method: 'HEAD', cache: 'no-store', redirect: 'error' });
+        if (res.status === 404) return null;
+        const tag = res.headers.get('etag');
+        if (!res.ok || !tag) throw new Error('Cannot verify server backup');
+        return tag;
+    }
+
+    function rememberVersion(tag, revision) {
+        localStorage.setItem(versionKey, tag);
+        serverVersion = tag;
+        if (revision !== localStorage.getItem(dirtyKey)) return;
+        localStorage.removeItem(dirtyKey);
+        showBackupStatus('server.saved');
+    }
+
+    async function syncBackup(allowReplace) {
+        if (!settings().serverBackup) return showBackupStatus('server.off');
+        showBackupStatus('server.busy');
+        const tag = await remoteVersion();
+        const revision = localStorage.getItem(dirtyKey);
+        if (!(await dbGetAllPacks()).length) {
+            if (!tag) return showBackupStatus('server.empty');
+            const res = await fetch(serverPath, { cache: 'no-store', redirect: 'error' });
+            if (!res.ok || res.headers.get('etag') !== tag) throw new Error('Backup changed');
+            const { packs, records } = await readBackup(await res.blob(), true);
+            if (!settings().serverBackup) return;
+            await insertBackup(packs, records);
+            rememberVersion(tag, revision);
+            toast(t('backup.done', { packs: packs.length, images: records.length }), 'success');
+            return;
+        }
+
+        // A different browser or tab may have updated the server copy.
+        if (tag && tag !== (serverVersion ?? localStorage.getItem(versionKey))) {
+            if (!allowReplace || !window.confirm(t('server.replace'))) {
+                showBackupStatus('server.conflict');
+                toast(t('server.conflict'), 'warning');
+                return;
+            }
+        } else if (tag && !revision && !allowReplace) {
+            serverVersion = tag;
+            return showBackupStatus('server.saved');
+        }
+        const archive = await createBackup();
+        if (!archive) return;
+        await readBackup(archive, true);
+        const data = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result.split(',')[1]);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(archive);
+        });
+        if (!settings().serverBackup) return;
+        if (await remoteVersion() !== tag) throw new Error('Backup changed');
+        const res = await fetch('/api/files/upload', {
+            method: 'POST', headers: ctx().getRequestHeaders(), redirect: 'error',
+            body: JSON.stringify({ name: serverName, data }),
+        });
+        if (!res.ok || !(await res.json()).path) throw new Error('Backup upload failed');
+        const saved = await remoteVersion();
+        if (!saved) throw new Error('Missing backup after upload');
+        rememberVersion(saved, revision);
+    }
+
+    function queueBackup(allowReplace = false) {
+        clearTimeout(backupTimer);
+        backupQueue = backupQueue.then(() => syncBackup(allowReplace)).catch(error => {
+            console.error(`${LOG} server backup failed`, error);
+            showBackupStatus('server.error');
+            toast(t('server.error'), 'error');
+        });
+        return backupQueue;
+    }
+
+    function scheduleBackup() {
+        localStorage.setItem(dirtyKey, uid('change'));
+        if (!settings().serverBackup) return;
+        clearTimeout(backupTimer);
+        showBackupStatus('server.busy');
+        backupTimer = setTimeout(() => queueBackup(), 1000);
     }
 
     async function dbDeleteImages(ids) {
@@ -380,6 +493,7 @@
             t2.oncomplete = () => resolve();
             t2.onerror = () => reject(t2.error);
         });
+        scheduleBackup();
     }
 
     /* ============================================================
@@ -1425,8 +1539,13 @@
     };
 
     async function refreshPacks() {
+        await backupQueue;
         state.packs = await dbGetAllPacks();
         if (!state.packs.length) {
+            if (settings().serverBackup && backupStatus === 'server.error') {
+                toast(t('server.error'), 'error');
+                return false;
+            }
             const p = { id: uid('pack'), name: t('pack.default'), created: Date.now(), updated: Date.now(), order: 0 };
             await dbPutPack(p);
             state.packs = [p];
@@ -1436,6 +1555,7 @@
             const found = state.packs.find((p) => p.id === remembered);
             state.activePackId = found ? found.id : state.packs[0].id;
         }
+        return true;
     }
 
     async function loadActiveImages(opening = false) {
@@ -2223,7 +2343,7 @@
         const version = ++state.openVersion;
         state.targetInput = input;
         buildModal();
-        await refreshPacks();
+        if (!await refreshPacks()) return;
         if (version !== state.openVersion) return;
         await loadActiveImages(true);
         if (version !== state.openVersion) return;
@@ -2241,7 +2361,7 @@
         const version = ++state.openVersion;
         state.targetInput = null;
         buildModal();
-        await refreshPacks();
+        if (!await refreshPacks()) return;
         if (version !== state.openVersion) return;
         await loadActiveImages(true);
         if (version !== state.openVersion) return;
@@ -2366,6 +2486,11 @@
                         </div>
 
                         <h4 class="ipk-settings__heading" data-i18n="backup.title"></h4>
+                        <label class="ipk-settings__row"><span data-i18n="server.title"></span><input type="checkbox" id="ipk_server"></label>
+                        <p class="ipk-settings__desc" data-i18n="server.hint"></p>
+                        <p role="status" id="ipk_server_status"></p>
+                        <button type="button" class="ipk-settings__primary" id="ipk_sync" data-i18n="server.sync"></button>
+                        <a href="${serverPath}" download="${serverName}" data-i18n="server.download"></a>
                         <p class="ipk-settings__desc" data-i18n="backup.hint"></p>
                         <button type="button" class="ipk-settings__primary" id="ipk_backup" data-i18n="backup.save"></button>
                         <button type="button" class="ipk-settings__primary" id="ipk_restore" data-i18n="backup.restore"></button>
@@ -2417,10 +2542,23 @@
             saveSettings();
         });
         wrap.querySelector('#ipk_set_open').addEventListener('click', openManager);
+        const server = wrap.querySelector('#ipk_server');
+        const sync = wrap.querySelector('#ipk_sync');
+        server.checked = !!s.serverBackup;
+        sync.disabled = !server.checked;
+        showBackupStatus(backupStatus);
+        server.addEventListener('change', () => {
+            settings().serverBackup = server.checked;
+            saveSettings();
+            sync.disabled = !server.checked;
+            queueBackup();
+        });
+        sync.addEventListener('click', () => queueBackup(true));
         const backup = wrap.querySelector('#ipk_backup');
         const restore = wrap.querySelector('#ipk_restore');
         const archive = wrap.querySelector('#ipk_archive');
         async function runBackup(file) {
+            await backupQueue;
             if (state.importJob) return toast(t('backup.busy'), 'warning');
             backup.disabled = restore.disabled = true;
             try {
@@ -2469,6 +2607,7 @@
         console.log(`${LOG} i18n locale: ${I18N_LANG}`);
 
         settings(); // materialize defaults
+        if (settings().serverBackup) queueBackup();
 
         // The Extensions panel may not exist yet — retry briefly.
         let tries = 0;

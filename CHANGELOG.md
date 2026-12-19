@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.0
+
+- Enable automatic backups in Image Packs settings to store a full snapshot in your SillyTavern account (`user/files/ST-ImagePacks.ipk`). Wait for the saved status before clearing site data. An empty browser database restores automatically on startup. Changes including deletions update this single snapshot; keep separate downloads for history.
+
 ## 1.5.0
 
 - Download all packs and images as a single `.ipk` backup in extension settings. Restore it as new packs without overwriting existing images. Download a fresh copy after library changes.
